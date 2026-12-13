@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Notebooks (this repo is script-based)
+*.ipynb
+.ipynb_checkpoints/
+
+# Model weights, checkpoints and run artefacts -- never commit these
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+runs/
+outputs/
+logs/
+checkpoints/
+predictions/
+wandb/
+
+# Data -- BraTS must be obtained from the official source
+data/
+!src/refineformer3d/data/
+*.nii
+*.nii.gz
+*.npy
+*.npz
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

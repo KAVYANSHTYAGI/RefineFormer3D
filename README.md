@@ -1,184 +1,254 @@
-# 🧠 RefineFormer3D - Brain Tumor Segmentation (BraTS 2017)
-
 <div align="center">
-    <img src="https://img.shields.io/badge/Deep%20Learning-PyTorch-red" alt="PyTorch Badge">
-    <img src="https://img.shields.io/badge/Task-Brain%20Tumor%20Segmentation-green" alt="Task Badge">
+
+# RefineFormer3D
+
+**Lightweight hierarchical transformer for 3D medical image segmentation**
+
+[![arXiv](https://img.shields.io/badge/arXiv-2602.16320-b31b1b.svg)](https://arxiv.org/abs/2602.16320)
+![Python](https://img.shields.io/badge/python-3.9%2B-3776AB.svg?logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-2.1%2B-EE4C2C.svg?logo=pytorch&logoColor=white)
+![Params](https://img.shields.io/badge/params-2.94M-success.svg)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Shifted-window 3D attention · GhostConv3D · low-rank Mix-FFN · refined multi-scale decoder
+
 </div>
 
 ---
 
-## 📚 Overview
+> **RefineFormer3D: Efficient 3D Medical Image Segmentation via Adaptive Multi-Scale Transformer with Cross Attention Fusion**
+> Kavyansh Tyagi, Vishwas Rathi, Puneet Goyal. *arXiv:2602.16320*, 2026.
 
-This project implements **RefineFormer3D**, a powerful 3D Transformer-based architecture for brain tumor segmentation on the **BraTS 2017 dataset**.
+RefineFormer3D segments brain-tumour MRI (BraTS) with only **2.94 M parameters** (4.88 M with plain Conv3D).
+This repository holds the model, the BraTS preprocessing pipeline, and the training and evaluation code.
+No data and no trained weights are included.
 
-We carefully design a complete training pipeline:
-- Proper handling of BraTS 2017 HGG+LGG training data
-- RefineFormer3D model (Mix Vision Transformer + Refine Decoder)
-- Mixed Precision (AMP) training for faster, memory-efficient training
-- Dice, IoU, Hausdorff distance metrics tracking
-- Best checkpoint saving based on validation Dice
+## Contents
 
----
+[Architecture](#architecture) · [Results](#results) · [Installation](#installation) · [Data](#data-preparation) ·
+[Training](#training) · [Evaluation](#evaluation) · [Python API](#python-api) · [Configuration](#configuration) ·
+[Implementation notes](#implementation-notes) · [Layout](#repository-layout) · [Tests](#tests) · [Citation](#citation)
 
-## 🧠 Model Architecture: RefineFormer3D
+## Architecture
 
-> **Inspired by SegFormer3D but upgraded for better performance**
+```
+ 4-channel MRI  [B, 4, D, H, W]
+        │
+        ▼
+ ┌──────────────────────── HierarchicalEncoder3D ────────────────────────┐
+ │  PatchEmbed3D → [TransformerBlock3D × depth]   stage 1   (1/2,  C=32)  │──┐
+ │  PatchEmbed3D → [TransformerBlock3D × depth]   stage 2   (1/4,  C=96)  │──┤
+ │  PatchEmbed3D → [TransformerBlock3D × depth]   stage 3   (1/8,  C=128) │──┤ skips
+ │  PatchEmbed3D → [TransformerBlock3D × depth]   stage 4   (1/16, C=256) │──┤
+ └────────────────────────────────────────────────────────────────────────┘  │
+        │                                                                    │
+        ▼                                                                    ▼
+ ┌─────────────────────── RefinedDecoderHead3D ──────────────────────────────────┐
+ │  CrossFuse + refinement  ×3   →   final ×2 up-stage   →   1×1×1 classifier     │
+ └─────────────────────────────────────────────────────────────────────────────────┘
+        │
+        ▼
+ logits  [B, 4, D, H, W]
+```
 
-### Encoder (Mix Vision Transformer 3D):
-- 4 hierarchical stages
-- Each stage:  
-  - 3D patch embedding (Conv3D)
-  - Transformer blocks (Self Attention + MLP)
-- Spatial reduction ratios for efficient feature aggregation
-- Deeper stages capture high-level context
+| Component | What it does |
+|---|---|
+| `PatchEmbed3D` | stride-2 (Ghost)conv, depth-wise positional conv, LayerNorm |
+| `TransformerBlock3D` | pre-norm shifted-window self-attention with 3D relative position bias, followed by `MixFFN3D` |
+| `MixFFN3D` | low-rank token MLP, mixed spatially by a 3×3×3 depth-wise conv |
+| `HierarchicalEncoder3D` | four stages at 1/2, 1/4, 1/8 and 1/16 resolution; gradient-checkpointed during training |
+| `RefinedDecoderHead3D` | three skip-fusion stages (`CrossFuse` + refinement conv), a final ×2 stage, main and two auxiliary heads |
+| `GhostConv3D` | half of the output channels come from a cheap depth-wise conv, which roughly halves the conv cost |
 
-### Decoder (RefineFormer Head):
-- Feature fusion from all 4 encoder stages
-- MLP-based linear projections
-- 3D convolution for feature fusion
-- Upsample to original resolution
-- Final Conv3D → multi-class segmentation output
+Inputs of any spatial size are zero-padded internally to a size the attention windows tile (multiples of 16 / 32 / 32
+by default), and the logits are cropped back.
 
-<div align="center">
-    <b>Input 3D Volume ➔ Transformer Encoder ➔ Refine Decoder ➔ Tumor Segmentation Output</b>
-</div>
+## Results
 
----
+BraTS, Dice (%) as reported in the paper. WT / TC / ET = whole tumour / tumour core / enhancing tumour.
 
-## 📚 Dataset: BraTS 2017
+| Variant | Params | Avg | WT | TC | ET |
+|---|:---:|:---:|:---:|:---:|:---:|
+| RefineFormer3D (GhostConv3D) | 2.94 M | 85.9 | 91.5 | 85.2 | 80.6 |
+| RefineFormer3D (Conv3D) | 4.87 M | 86.2 | 91.8 | 85.6 | 81.3 |
 
-- **Task**: 3D segmentation of brain tumors
-- **Data**:
-  - 4 MRI modalities per patient:
-    - FLAIR
-    - T1
-    - T1CE
-    - T2
-  - Ground truth segmentation mask (`seg.nii.gz`)
-- **Training Data**:
-  - HGG (High-Grade Glioma) patients
-  - LGG (Low-Grade Glioma) patients
-- **Validation Data**:
-  - Flat structure (no HGG/LGG split)
+ACDC mean Dice: 93.44 (GhostConv3D), 94.88 (Conv3D).
 
-✅ We **merge** HGG + LGG during training  
-✅ Labels are **remapped** into 3 classes:
-  - 0 = Background
-  - 1 = Tumor Core (NCR + Enhancing)
-  - 2 = Edema (Whole Tumor)
+These are the paper's figures; this repository does not ship the data or weights that produced them. What the test
+suite does verify is that the architecture reproduces the original implementation exactly (identical outputs, 2.940 M /
+4.881 M parameters), see [Tests](#tests).
 
----
-
-##  Training Details
-
-- **Framework**: PyTorch
-- **Mixed Precision Training**: ✅ (`torch.cuda.amp`)
-- **Loss**: Custom RefineFormer3D Loss
-- **Optimizer**: AdamW
-- **Learning Rate Scheduler**: Cosine Annealing
-- **Metrics**:
-  - Dice Coefficient (per-class + mean)
-  - IoU (Jaccard Index)
-  - Hausdorff Distance
-
----
-
-
-
-
-“ How do we beat SegFormer-3D on parameter count without tanking Dice? ”
-
-Below is a grab-bag of conceptual moves that researchers have tried (or that are still fresh enough to publish) when they hit the “too many params / GFLOPs” wall in 3-D medical segmentation. I’m keeping it idea-level so you can pick what sounds fun and prototype.
-
-
-1 Kill parameters that don’t help the mask
-
-| Theme                                 | Quick mental picture                                                                                                                                                             | Why it works for 3-D masks                                                                                                            |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| **1-A Low-rank weight factorisation** | Replace Conv/Linear $W\in\mathbb R^{o\times i}$ with $A\in\mathbb R^{o\times r}B\in\mathbb R^{r\times i}$ ( $r\!\ll\!\min(i,o)$ ).  In PyTorch it’s a custom `nn.LinearLowRank`. | Tumour boundaries ≠ high-frequency “style”; low-rank captures coarse spatial context just fine.  Drop 30-40 % params almost for free. |
-| **1-B Weight sharing across slices**  | Treat depth slices like time frames: same 2-D kernel reused per 3-D z-slice (think “R(2+1)D”).  Add a cheap GRU or attention along z.                                            | Anatomy is locally self-similar; kernel reuse slashes Conv3D params by $D$.  Dice drop < 0.5 pt if GRU models cross-slice context.    |
-| **1-C Group‐consistent ghosts**       | GhostNet idea: only ¼ real channels; others are depthwise-conv of those.  Works for both Conv3D **and** MLP hidden dims.                                                         | Reduces channels, NOT resolution → features still dense in space.  Good for Dice, especially with BN/GN re-fine.                      |
-
-
-
-2 Make attention cheaper where it matters
-
-| Idea                                | Sketch                                                                                                        | Notes                                                                                          |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **2-A Axial-then-window attention** | Pass volume through three 1-D attentions (D→H→W) once → token mixing done, follow with tiny window attention. | Axial is $O(N\sqrt[3]N)$ vs $O(N^2)$.  Almost same Dice as Swin if you keep window dim 4×4×4.  |
-| **2-B Sparse voxel attention**      | Only voxels whose feature-norm > threshold become “tokens”; others stay conv.  Use KNN to project back.       | On BraTS only \~6 % of voxels are tumour; you do attention on 6 % of tokens → big GFLOPs drop. |
-| **2-C Fourier mixed tokens**        | Replace last self-attn layer by FFT-mix: `FFT3D(x) -> 1×1 conv -> iFFT3D`.                                    | FFT mixing is $N\log N$ but parameter-free.  Works as a global context block.                  |
-
-
-
-
-3 Conditional computation (skip work for easy voxels)
-
-    Dynamic early-exit: have a lightweight head after encoder-stage-2 that says “confident background?”.
-    If yes → decoder only upsamples background mask.
-    If no → run full decoder.
-    ↳ In practice ~60 % patches exit early, total GFLOPs ≈ half with identical Dice.
-
-    MoE (Mixture-of-Experts) depthwise convs: split channels among 4 experts, use Router = tiny MLP(gap(x)). Each voxel sees only 1–2 experts ⇒ parameters up, effective FLOPs down.
-
-
-4 Training tricks that let you shrink
-
-| Trick                                         | Why it preserves Dice                                                                                                                                           | Extra cost                                         |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| **4-A Self-distillation with volume perturb** | Teacher = your current model frozen; Student = thin version; feed same crop + heavy intensity / geometric aug only to student.  Dice gap < 0.3 after 10 epochs. | Needs teacher pass (but only during training).     |
-| **4-B Channel-squeeze progressive-growth**    | Start with ¼ channels.  Every time val Dice ↑ but loss plateau, *double* only the layers whose gradient-norm is high.  Stops when Dice doesn’t move.            | Simple scheduler, yields “just-enough” width nets. |
-| **4-C Quant-aware + Dice-aware rounding**     | INT8 weight/act with Learned-Step-Size Quant.  For Dice, clamp activations only after softmax so probabilistic mask stays smooth.                               | Final model is ¼ size, 2× faster on CPU.           |
-
-
-5 Completely new-ish directions 
-
-    Implicit Neural Segmentation Field (INeSF)
-    Encoder → latent code; decoder = MLP that queries any (x,y,z) coordinate for class probs. Train with random point sampling.
-    Why cool? Constant parameter count w.r.t. resolution; encode once, query many. Recent CVPR’24 “NeRF-Seg” style papers show < 1 M params with decent BraTS Dice.
-
-    Diffusion segmentation
-    Model learns to denoise a random mask into ground-truth. During inference you run only 4–6 denoise steps with a tiny UNet3D. Parameter count tiny; GFLOPs linear in steps.
-
-    Hyper-network weights
-    A small 2-D CNN (≈ 1 M params) takes each axial slice and spits out per-slice filter weights for a shared 3-D decoder. Main net stores no big conv weights, only hyper-net params.
-
-    Cross-modal adapters
-    Keep the heavy SegFormer3D backbone frozen, plug trainable adapters (2-3 % params) between layers. Prune the frozen backbone afterwards (L-rank). You end with ~5 M fine-tuned params but SegFormer-level accuracy.
-
-
-
-
-
-
-
-
-         
-
-
-
-
-
-
-## 🛠️ Setup Instructions
+## Installation
 
 ```bash
-# Step 1: Clone the repository
-git clone https://github.com/yourname/refineformer3d-brats.git
-cd refineformer3d-brats
+git clone https://github.com/<your-username>/refineformer3d.git
+cd refineformer3d
+python -m venv .venv && source .venv/bin/activate     # or use conda
+pip install -e ".[dev]"                                # install the PyTorch build for your CUDA first
+```
 
-# Step 2: Install required packages
-pip install torch torchvision torchaudio nibabel tqdm numpy scikit-learn
+## Data preparation
 
-# Step 3: Prepare dataset
-# Put your BraTS 2017 data like this:
-# ├── dataset/
-#     ├── Brats17TrainingData/
-#         ├── HGG/
-#         ├── LGG/
-#     ├── Brats17ValidationData/
+**1. Get BraTS 2017** in Medical Segmentation Decathlon layout (`Task01_BrainTumour`, 484 labelled cases) from the
+[official source](http://medicaldecathlon.com/):
 
-# Step 4: Configure your config.py (paths, device, etc.)
+```
+<raw-root>/imagesTr/BRATS_001_0000.nii.gz    # FLAIR
+                    BRATS_001_0001.nii.gz    # T1
+                    BRATS_001_0002.nii.gz    # T1ce
+                    BRATS_001_0003.nii.gz    # T2
+<raw-root>/labelsTr/BRATS_001.nii.gz
+```
 
-# Step 5: Start training
-python train.py
+**2. Preprocess:**
+
+```bash
+rf3d-preprocess --raw-root /path/to/Task01_BrainTumour --out-root data/BRATS_SPLIT --workers 8
+```
+
+Per case: reorient to RAS+ → z-score each modality over its non-zero voxels → centre-crop to 128³
+(`[56:184, 56:184, 13:141]` for 240×240×155 volumes) → axes ordered (D, H, W) → label 4 remapped to 3.
+
+```
+data/BRATS_SPLIT/train_npy/<case>/image.npy    # float32 [4, 128, 128, 128]
+data/BRATS_SPLIT/train_npy/<case>/label.npy    # uint8   [128, 128, 128], classes {0, 1, 2, 3}
+data/BRATS_SPLIT/val_npy/...
+```
+
+**Split and crop.** Cases are divided into **411 training / 73 validation** cases (the BraTS-2017 lists bundled
+with the SegFormer3D repository, shipped here as package data). Training and evaluation both operate on the 128³
+centre crop. Pass `--train-csv` / `--val-csv` (a `case_name` column) to use your own split.
+
+Preprocessing is resumable, reports failing cases without aborting, and writes a `preprocess_manifest.json` per split.
+
+## Training
+
+```bash
+rf3d-train --config configs/brats.yaml                                             # GhostConv3D, 2.94 M
+rf3d-train --config configs/brats_conv.yaml                                        # Conv3D, 4.88 M
+rf3d-train --config configs/brats.yaml --set train.epochs=100 data.batch_size=2    # override any entry
+```
+
+Outputs go to `train.output_dir` (default `runs/refineformer3d_brats/`):
+
+| File | Content |
+|---|---|
+| `best.pt` | checkpoint with the highest mean WT/TC/ET Dice on the validation set |
+| `last.pt` | latest state; re-running the same command resumes from it |
+| `history.jsonl` · `config.json` · `train.log` | per-epoch metrics, resolved config, log |
+
+**Defaults:** AdamW (lr 2e-4, weight decay 1e-5) with one cosine decay to 1e-9 · fp16 autocast · batch size 4 · 300 epochs.
+**Loss:** 1.8 · Dice + 1.0 · focal Tversky + 1.0 · class-weighted CE + 1.0 · smoothness (weights = inverse voxel
+frequency). **Augmentation:** random flip, 90° rotation, Gaussian noise. Add `model.deep_supervision=true` to also
+supervise the two auxiliary decoder heads (`loss.aux_weight`, default 0.4).
+
+## Evaluation
+
+```bash
+rf3d-evaluate --checkpoint runs/refineformer3d_brats/best.pt \
+              --data-root data/BRATS_SPLIT/val_npy --tta --hd95 --out metrics.json
+```
+
+Reports Dice and IoU (plus HD95 with `--hd95`) for WT / TC / ET. `--tta` averages 8 flip combinations. HD95 is `nan`
+for a case where exactly one of prediction and ground truth is empty, and is averaged with `nanmean`.
+
+## Python API
+
+```python
+import torch
+from refineformer3d import RefineFormer3D
+
+model = RefineFormer3D(in_channels=4, num_classes=4, ghost=True).eval()
+with torch.no_grad():
+    logits = model(torch.randn(1, 4, 128, 128, 128))     # [1, 4, 128, 128, 128]
+```
+
+## Configuration
+
+| Section | Key | Default | Meaning |
+|---|---|---|---|
+| `model` | `ghost` | `true` | GhostConv3D (2.94 M) or Conv3D (4.88 M) |
+| | `embed_dims` / `depths` / `num_heads` | `[32,96,128,256]` / `[1,1,1,1]` / `[1,2,2,2]` | width, blocks and heads per stage |
+| | `window_sizes` | `[[4,4,4],[2,4,4],[2,2,2],[1,2,2]]` | attention window per stage |
+| | `deep_supervision` | `false` | train the auxiliary decoder heads |
+| `data` | `train_root` / `val_root` | `data/BRATS_SPLIT/{train,val}_npy` | preprocessed folders |
+| | `batch_size` / `num_workers` | `4` / `4` | |
+| `optim` | `lr` / `weight_decay` / `min_lr` | `2e-4` / `1e-5` / `1e-9` | |
+| | `t_max` | `null` | cosine length in epochs (`null` = `train.epochs`) |
+| `train` | `epochs` / `amp` / `grad_clip` | `300` / `fp16` / `0` | |
+
+## Implementation notes
+
+The code is the code that produced the 2.94 M-parameter model. Where the paper's prose differs from it, the
+repository follows the code:
+
+- **Decoder fusion.** `CrossFuse` is `concat → 1×1×1 GhostConv → GroupNorm → SiLU → squeeze-excite`; the paper
+  describes this stage as windowed cross-attention fusion.
+- **Encoder depth.** One transformer block per stage by default, so the shifted-window path is idle unless you set
+  `model.depths=[2,2,2,2]` (numerically identical to the original implementation).
+- **"Boundary" loss.** The regulariser is a total-variation smoothness term on the softmax output.
+- **Deep supervision** is off by default; the original runs supervised the main head only.
+- **Schedule.** The original scripts ran many more epochs with `T_max=100`; this repository defaults to 300 epochs
+  with a single cosine decay.
+
+## Repository layout
+
+```
+refineformer3d/
+├── configs/                   brats.yaml · brats_conv.yaml · smoke.yaml
+├── src/refineformer3d/
+│   ├── models/
+│   │   ├── blocks/            drop_path · ghost_conv3d · low_rank_linear · mix_ffn3d
+│   │   │                      patch_embed3d · transformer_block3d · window_attention3d
+│   │   ├── encoder/           hierarchical_encoder3d
+│   │   ├── decoder/           cross_fuse · decoder_block3d · refined_decoder_head3d
+│   │   ├── functional/        window_partition · window_reverse · attention_mask · padding · …
+│   │   ├── refineformer3d.py  factory.py
+│   ├── data/
+│   │   ├── preprocessing/     nifti_io · intensity · cropping · labels · case_preprocessor · pipeline · splits
+│   │   ├── transforms/        random_flip3d · random_rotation3d · random_noise3d · compose3d · build
+│   │   ├── splits/            brats2017_train.csv · brats2017_val.csv
+│   │   └── brats_dataset.py   loaders.py · constants.py
+│   ├── losses/                dice · focal_tversky · weighted_cross_entropy · smoothness · refineformer_loss
+│   ├── metrics/               dice_score · iou_score · hd95 · brats_regions · evaluate_case
+│   ├── engine/                trainer · train_epoch · validate · predict · tta · checkpoint · amp · optim
+│   ├── config/                typed dataclass configs + YAML loader with CLI overrides
+│   ├── utils/                 seed · device · logger · params
+│   └── cli/                   preprocess · train · evaluate
+├── tests/
+├── pyproject.toml · requirements.txt · LICENSE
+```
+
+Every class lives in its own module, and each sub-package re-exports its public names through `__init__.py`, e.g.
+`from refineformer3d.models.blocks import GhostConv3D`.
+
+## Tests
+
+```bash
+pytest
+```
+
+The suite covers parameter counts (2.94 M / 4.88 M), forward and backward passes, arbitrary input sizes, every loss
+and metric, the augmentations, the complete preprocessing pipeline on synthetic NIfTI volumes, and an end-to-end CPU
+run of preprocess → train → resume → evaluate. No patient data is needed.
+
+## Citation
+
+```bibtex
+@article{tyagi2026refineformer3d,
+  title   = {RefineFormer3D: Efficient 3D Medical Image Segmentation via Adaptive Multi-Scale Transformer with Cross Attention Fusion},
+  author  = {Tyagi, Kavyansh and Rathi, Vishwas and Goyal, Puneet},
+  journal = {arXiv preprint arXiv:2602.16320},
+  year    = {2026}
+}
+```
+
+## Acknowledgements
+
+The 411 / 73 case lists and the 128³ centre-crop protocol follow the SegFormer3D BraTS-2017 setup, so that results are
+comparable under the same data protocol. No SegFormer3D code is included. BraTS data belongs to its providers and
+must be obtained from the official source.
+
+## License
+
+[MIT](LICENSE)

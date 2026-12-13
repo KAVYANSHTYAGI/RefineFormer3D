@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "refineformer3d"
+version = "0.1.0"
+description = "RefineFormer3D: lightweight hierarchical transformer for 3D medical image segmentation (BraTS)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.23",
+    "scipy>=1.10",
+    "nibabel>=5.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.60",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+rf3d-preprocess = "refineformer3d.cli.preprocess:main"
+rf3d-train = "refineformer3d.cli.train:main"
+rf3d-evaluate = "refineformer3d.cli.evaluate:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+refineformer3d = ["data/splits/*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

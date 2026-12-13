@@ -1,0 +1,41 @@
+# RefineFormer3D (GhostConv3D, ~2.94M params) on BraTS-2017, 4 classes.
+model:
+  in_channels: 4
+  num_classes: 4
+  ghost: true                 # false -> plain Conv3D variant (~4.88M params)
+  deep_supervision: false
+
+data:
+  train_root: data/BRATS_SPLIT/train_npy
+  val_root: data/BRATS_SPLIT/val_npy
+  batch_size: 4
+  val_batch_size: 4
+  num_workers: 4
+
+augment:
+  flip_p: 0.5
+  rotate_p: 0.5
+  noise_p: 0.3
+  noise_std: 0.01
+
+loss:
+  dice_weight: 1.8
+  tversky_weight: 1.0
+  ce_weight: 1.0
+  smoothness_weight: 1.0
+
+optim:
+  lr: 2.0e-4
+  weight_decay: 1.0e-5
+  scheduler: cosine
+  t_max: null                 # null -> one cosine over all epochs
+  min_lr: 1.0e-9
+
+train:
+  epochs: 300
+  amp: fp16                   # fp16 | bf16 | none
+  grad_clip: 0.0
+  resume: true
+  device: cuda
+  seed: 42
+  output_dir: runs/refineformer3d_brats

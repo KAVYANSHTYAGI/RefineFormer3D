@@ -1,0 +1,5 @@
+# Plain Conv3D variant (~4.88M params). Everything else matches brats.yaml.
+model:
+  ghost: false
+train:
+  output_dir: runs/refineformer3d_brats_conv

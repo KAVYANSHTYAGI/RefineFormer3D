@@ -1,0 +1,9 @@
+# Tiny CPU-friendly config used by the end-to-end smoke test.
+data:
+  batch_size: 2
+  val_batch_size: 1
+  num_workers: 0
+train:
+  epochs: 2
+  device: cpu
+  output_dir: runs/smoke
