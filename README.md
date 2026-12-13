@@ -10,7 +10,7 @@
 ![Params](https://img.shields.io/badge/params-2.94M-success.svg)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Shifted-window 3D attention · GhostConv3D · low-rank Mix-FFN · refined multi-scale decoder
+Shifted-window 3D attention · GhostConv3D · low-rank Mix-FFN · refined multi-scale decoder · profiler and fused Triton kernels
 
 </div>
 
@@ -20,14 +20,14 @@ Shifted-window 3D attention · GhostConv3D · low-rank Mix-FFN · refined multi-
 > Kavyansh Tyagi, Vishwas Rathi, Puneet Goyal. *arXiv:2602.16320*, 2026.
 
 RefineFormer3D segments brain-tumour MRI (BraTS) with only **2.94 M parameters** (4.88 M with plain Conv3D).
-This repository holds the model, the BraTS preprocessing pipeline, and the training and evaluation code.
-No data and no trained weights are included.
+This repository holds the model, the BraTS preprocessing pipeline, the training and evaluation code, and a
+[profiler with fast-inference options](#profiling-and-fast-inference). No data and no trained weights are included.
 
 ## Contents
 
 [Architecture](#architecture) · [Results](#results) · [Installation](#installation) · [Data](#data-preparation) ·
 [Training](#training) · [Improved recipe](#improved-recipe-optional) · [Evaluation](#evaluation) · [Python API](#python-api) · [Configuration](#configuration) ·
-[Implementation notes](#implementation-notes) · [Layout](#repository-layout) · [Tests](#tests) · [Citation](#citation)
+[Implementation notes](#implementation-notes) · [Profiling](#profiling-and-fast-inference) · [Layout](#repository-layout) · [Tests](#tests) · [Citation](#citation)
 
 ## Architecture
 
@@ -255,6 +255,57 @@ repository follows the code:
 - **Schedule.** The original scripts ran many more epochs with `T_max=100`; this repository defaults to 300 epochs
   with a single cosine decay.
 
+## Profiling and fast inference
+
+`rf3d-profile` reports complexity, latency, per-module time, the most expensive operators and the effect of each
+inference option on speed and on the predictions:
+
+```bash
+rf3d-profile --size 128 --modules 3 --ops 10                       # where do the time and MACs go?
+rf3d-profile --checkpoint runs/<run>/best.pt --sweep --json profile.json   # compare all inference configurations
+rf3d-profile --precision fp16 --channels-last --fused               # one configuration
+rf3d-profile --trace trace.json                                     # Chrome / Perfetto trace
+```
+
+`--sweep` runs a ladder of configurations on copies of the model and prints, for each, median / p95 latency, speed-up,
+CUDA kernels per pass, peak memory, the largest logit difference to the first row and the share of voxels with the
+same predicted class. A configuration that fails (for example a cuDNN algorithm that needs gigabytes of workspace) is
+reported and the sweep continues. The same switches are available in Python:
+
+```python
+from refineformer3d.inference import prepare_for_inference
+
+fast = prepare_for_inference(model, precision="fp16", channels_last=True, fused_kernels=True)
+logits = fast(volume)                      # float32 logits, no gradients
+```
+
+| Option | What it does | Needs |
+|---|---|---|
+| `precision` `fp16` / `bf16` | autocast; weights stay float32, normalisations and softmax stay float32 | |
+| `channels_last` | `channels_last_3d` memory layout | |
+| `fused_kernels` | Triton kernels: fused **window attention** (scores, relative bias, shift mask, softmax and value product in one kernel, any window size) and fused **GroupNorm + SiLU** (a statistics pass and a normalise-activate pass; deterministic) | CUDA, Triton |
+| `cuda_graphs` | replays the whole network as a captured CUDA graph (one per input size) | CUDA |
+| `compile` | `torch.compile` (`compile_mode="reduce-overhead"` adds CUDA graphs) | |
+
+Every fused path falls back to the PyTorch reference path when Triton or CUDA is missing, and is only used without
+autograd, so training and the checkpoints are unchanged (`GroupNormSiLU` has the same parameter names as `GroupNorm`).
+The tests compare each kernel with the PyTorch reference: fp32 agrees to about 1e-6, and in half precision the fused
+window attention is at least as close to the fp32 result as PyTorch's own half-precision path (in bf16 on the widest
+stage the error against fp32 is 0.007 fused against 0.085 unfused).
+
+**Where the compute goes.** At 128³ the model needs 192.6 GMACs, and **one layer, the 3×3×3 Ghost convolution of the
+final ×2 decoder stage, is 68 % of them** (130 GMACs; it runs at the full 128³ resolution on 96 input channels). The
+attention is a small share. Making the model substantially cheaper therefore needs an architectural change to that
+stage (and retraining); no inference switch can remove those MACs. The fused kernels attack the memory-bound parts
+(GroupNorm, window attention) around it.
+
+**What was measured.** On the author's RTX 5080, which was **shared with another job running at ~95 % utilisation**, so
+latencies are indicative and should be repeated on an idle GPU. GroupNorm + SiLU on a `48 × 128³` tensor took 1.4 ms
+fused against 10.5 ms in PyTorch. For the whole model at 128³ (batch 1): fp32 eager 73 ms, with fused kernels 59 ms
+(×1.23, 269 → 233 CUDA kernels). `channels_last` was **slower** (×0.47 in fp32) and fp16 in the default layout failed
+with a 10 GiB cuDNN allocation on this GPU, while fp16 with `channels_last` ran; always check the sweep on your own
+hardware rather than assuming a switch helps.
+
 ## Repository layout
 
 ```
@@ -262,7 +313,7 @@ refineformer3d/
 ├── configs/                   brats.yaml · brats_conv.yaml · brats_plus.yaml · smoke.yaml · smoke_plus.yaml
 ├── src/refineformer3d/
 │   ├── models/
-│   │   ├── blocks/            drop_path · ghost_conv3d · low_rank_linear · mix_ffn3d
+│   │   ├── blocks/            drop_path · ghost_conv3d · group_norm_silu · low_rank_linear · mix_ffn3d
 │   │   │                      patch_embed3d · transformer_block3d · window_attention3d · linear_attention3d
 │   │   │                      blur_pool3d · max_blur_pool3d · full_resolution_stem
 │   │   ├── encoder/           hierarchical_encoder3d
@@ -275,13 +326,16 @@ refineformer3d/
 │   │   │                      random_gamma3d · random_intensity3d · compose3d · build
 │   │   ├── splits/            brats2017_train.csv · brats2017_val.csv
 │   │   └── brats_dataset.py   loaders.py · constants.py
+│   ├── kernels/               Triton: window_attention · group_norm_silu (availability check, PyTorch fallbacks)
+│   ├── inference/             inference_config · inference_model · cuda_graph_runner · prepare
+│   ├── profiling/             complexity · latency · memory · module_timing · op_profile · sweep · report
 │   ├── losses/                dice · focal_tversky · weighted_cross_entropy · smoothness · region_dice · refineformer_loss
 │   ├── metrics/               dice_score · iou_score · hd95 · brats_regions · evaluate_case
 │   ├── engine/                trainer · train_epoch · validate · predict · tta · checkpoint · amp · optim · ema
 │   ├── config/                typed dataclass configs + YAML loader with CLI overrides
 │   ├── postprocess/           suppress_small_enhancing · remove_small_islands · postprocess_prediction
 │   ├── utils/                 seed · device · logger · params
-│   └── cli/                   preprocess · train · evaluate
+│   └── cli/                   preprocess · train · evaluate · profile
 ├── tests/
 ├── pyproject.toml · requirements.txt · LICENSE
 ```
@@ -298,7 +352,9 @@ pytest
 The suite covers parameter counts (2.94 M / 4.88 M), forward and backward passes, arbitrary input sizes, every loss
 and metric, the augmentations, the complete preprocessing pipeline on synthetic NIfTI volumes, and an end-to-end CPU
 run of preprocess → train → resume → evaluate, also with the full improved recipe (EMA, warm-up, extra augmentation,
-full-resolution path, post-processing). No patient data is needed.
+full-resolution path, post-processing). The fused Triton kernels and CUDA graphs are compared with the PyTorch
+reference (those tests run only when a CUDA device and Triton are present), and the profiling tools and CLI are
+exercised. No patient data is needed.
 
 ## Citation
 

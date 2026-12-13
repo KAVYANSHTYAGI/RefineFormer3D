@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 
 from .ghost_conv3d import GhostConv3D
+from .group_norm_silu import GroupNormSiLU
 
 
 class FullResolutionStem(nn.Module):
@@ -19,8 +20,7 @@ class FullResolutionStem(nn.Module):
             self.conv = GhostConv3D(in_channels, out_channels, kernel_size=3, padding=1)
         else:
             self.conv = nn.Conv3d(in_channels, out_channels, kernel_size=3, padding=1, bias=False)
-        self.norm = nn.GroupNorm(num_groups=min(4, out_channels), num_channels=out_channels)
-        self.act = nn.SiLU()
+        self.norm = GroupNormSiLU(num_groups=min(4, out_channels), num_channels=out_channels)   # GroupNorm + SiLU
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(self.norm(self.conv(x)))
+        return self.norm(self.conv(x))

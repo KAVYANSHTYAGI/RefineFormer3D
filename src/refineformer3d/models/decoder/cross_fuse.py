@@ -2,7 +2,7 @@
 import torch
 import torch.nn as nn
 
-from ..blocks import GhostConv3D
+from ..blocks import GhostConv3D, GroupNormSiLU
 
 
 class CrossFuse(nn.Module):
@@ -19,8 +19,7 @@ class CrossFuse(nn.Module):
             self.fuse = GhostConv3D(in_ch + skip_ch, out_ch, ratio=ratio, kernel_size=1)
         else:
             self.fuse = nn.Conv3d(in_ch + skip_ch, out_ch, kernel_size=1, bias=False)
-        self.norm = nn.GroupNorm(num_groups=min(16, out_ch), num_channels=out_ch)
-        self.act = nn.SiLU()
+        self.norm = GroupNormSiLU(num_groups=min(16, out_ch), num_channels=out_ch)   # GroupNorm + SiLU
         self.se = nn.Sequential(
             nn.AdaptiveAvgPool3d(1),
             nn.Conv3d(out_ch, out_ch // 4, kernel_size=1),
@@ -30,5 +29,5 @@ class CrossFuse(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        x = self.act(self.norm(self.fuse(torch.cat([x, skip], dim=1))))
+        x = self.norm(self.fuse(torch.cat([x, skip], dim=1)))
         return x * self.se(x)

@@ -5,8 +5,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..blocks import GhostConv3D
-from ..functional import dynamic_group_norm, resize_logits
+from ..blocks import GhostConv3D, GroupNormSiLU
+from ..functional import resize_logits
 from .decoder_block3d import DecoderBlock3D
 
 
@@ -35,8 +35,7 @@ class RefinedDecoderHead3D(nn.Module):
         self.final_up = nn.Sequential(
             nn.Upsample(scale_factor=2, mode="trilinear", align_corners=False),
             GhostConv3D(dec[2] + full_res_channels, dec[3], ratio=2, kernel_size=3, padding=1),
-            dynamic_group_norm(dec[3]),
-            nn.SiLU(),
+            GroupNormSiLU(min(16, dec[3]), dec[3]),
             nn.Dropout3d(p=0.1),
         )
         self.seg_head = nn.Conv3d(dec[3], num_classes, kernel_size=1)

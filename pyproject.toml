@@ -25,6 +25,7 @@ dev = ["pytest>=7"]
 rf3d-preprocess = "refineformer3d.cli.preprocess:main"
 rf3d-train = "refineformer3d.cli.train:main"
 rf3d-evaluate = "refineformer3d.cli.evaluate:main"
+rf3d-profile = "refineformer3d.cli.profile:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -3,8 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..blocks import GhostConv3D
-from ..functional import dynamic_group_norm
+from ..blocks import GhostConv3D, GroupNormSiLU
 from .cross_fuse import CrossFuse
 
 
@@ -16,7 +15,7 @@ class DecoderBlock3D(nn.Module):
         self.attn_fuse = CrossFuse(in_ch, skip_ch, out_ch, ghost=ghost)
         conv = (GhostConv3D(out_ch, out_ch, ratio=2, kernel_size=3, padding=1) if ghost
                 else nn.Conv3d(out_ch, out_ch, kernel_size=3, padding=1, bias=False))
-        self.conv = nn.Sequential(conv, dynamic_group_norm(out_ch), nn.SiLU(), nn.Dropout3d(p=0.1))
+        self.conv = nn.Sequential(conv, GroupNormSiLU(min(16, out_ch), out_ch), nn.Dropout3d(p=0.1))
 
     def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
         x = F.interpolate(x, size=skip.shape[2:], mode="trilinear", align_corners=False)

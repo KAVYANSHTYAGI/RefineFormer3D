@@ -5,6 +5,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ...kernels import fused_window_attention, triton_available
+
 
 class WindowAttention3D(nn.Module):
     """Self-attention inside local 3D windows (Swin-style), cost linear in volume size."""
@@ -32,10 +34,14 @@ class WindowAttention3D(nn.Module):
         self.register_buffer("rel_idx", relative.sum(-1))
         self.relative_bias = nn.Parameter(
             torch.zeros((2 * wd - 1) * (2 * wh - 1) * (2 * ww - 1), num_heads))
+        self.use_fused_kernel = False      # inference only: one fused Triton kernel (see ``refineformer3d.inference``)
 
     def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """``x``: ``[B * nW, N, C]``; ``mask``: ``[nW, N, N]`` additive mask or ``None``."""
         B_, N, C = x.shape
+        if self.use_fused_kernel and not torch.is_grad_enabled() and x.is_cuda and triton_available():
+            bias = self.relative_bias[self.rel_idx.view(-1)].view(N, N, -1).permute(2, 0, 1)
+            return self.proj(fused_window_attention(self.qkv(x), bias, mask, self.num_heads, self.scale))
         qkv = self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads)
         q, k, v = qkv.permute(2, 0, 3, 1, 4)
 
