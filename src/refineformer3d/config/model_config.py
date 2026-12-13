@@ -26,3 +26,11 @@ class ModelConfig:
     attn_drop_rate: float = 0.0
     drop_path_rate: float = 0.1
     deep_supervision: bool = False
+
+    # Optional refinements (all off by default, so the defaults reproduce the paper model exactly).
+    full_res_path: bool = False       # full-resolution detail branch fused into the last decoder stage
+    full_res_channels: int = 16       # width of that branch
+    antialias: bool = False           # low-pass filter before the stride-2 patch embeddings of stages 2-4
+    attention: str = "window"         # "window" (paper) | "linear" (global linear attention) | "window_linear" (both, gated)
+    linear_stages: List[int] = field(default_factory=lambda: [0, 1, 2, 3])   # stages that use `attention`
+    linear_share_projections: bool = True   # window_linear: reuse the window attention's q/k/v/out projections

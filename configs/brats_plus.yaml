@@ -1,0 +1,60 @@
+# RefineFormer3D with every optional refinement switched on (GhostConv3D). Same data protocol as brats.yaml
+# (411 / 73 split, 128^3 centre crop). Parameter count: ~2.95M (+ ~11k for the full-resolution path).
+# None of these settings has been tuned or benchmarked on real BraTS data -- treat them as a starting point.
+model:
+  ghost: true
+  deep_supervision: true       # supervise the two auxiliary decoder heads (loss.aux_weight)
+  full_res_path: true          # full-resolution detail branch fused into the last decoder stage
+  full_res_channels: 16
+  antialias: true              # low-pass filter before the stride-2 patch embeddings of stages 2-4
+  attention: window_linear     # window attention + gated global linear attention (window | linear | window_linear)
+  linear_stages: [0, 1, 2, 3]  # stages that use `attention`
+  linear_share_projections: true   # global branch reuses the window attention's projections (+1 scalar per block)
+
+data:
+  train_root: data/BRATS_SPLIT/train_npy
+  val_root: data/BRATS_SPLIT/val_npy
+  batch_size: 4
+  val_batch_size: 4
+  num_workers: 4
+
+augment:
+  flip_p: 0.5
+  rotate_p: 0.5
+  noise_p: 0.3
+  noise_std: 0.01
+  spatial_p: 0.4               # scale / rotation / translation, incl. odd-voxel shifts
+  scale_range: [0.85, 1.15]
+  rotate_deg: 15
+  translate_vox: 4
+  elastic_alpha: 4             # mild elastic deformation (voxels)
+  gamma_p: 0.3
+  gamma_range: [0.7, 1.5]
+  intensity_p: 0.3
+  intensity_scale: 0.1
+  intensity_shift: 0.1
+
+loss:
+  dice_weight: 1.8
+  tversky_weight: 1.0
+  ce_weight: 1.0
+  smoothness_weight: 1.0
+  region_dice_weight: 1.0      # soft Dice directly on WT / TC / ET
+  aux_weight: 0.4
+
+optim:
+  lr: 2.0e-4
+  weight_decay: 1.0e-5
+  scheduler: cosine
+  warmup_epochs: 10
+  min_lr: 1.0e-7
+
+train:
+  epochs: 500
+  amp: bf16                    # more robust than fp16 for attention
+  grad_clip: 1.0
+  ema_decay: 0.999             # validate / save the EMA weights
+  resume: true
+  device: cuda
+  seed: 42
+  output_dir: runs/refineformer3d_brats_plus

@@ -1,17 +1,20 @@
 """One optimisation epoch."""
+from typing import Optional
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from .amp import autocast_context
+from .ema import ModelEMA
 
 
 def train_one_epoch(model: nn.Module, loader: DataLoader, criterion: nn.Module,
                     optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler,
                     device: torch.device, amp: str = "fp16", grad_clip: float = 0.0,
-                    deep_supervision: bool = False) -> float:
-    """Train for one epoch and return the mean per-sample loss."""
+                    deep_supervision: bool = False, ema: Optional[ModelEMA] = None) -> float:
+    """Train for one epoch and return the mean per-sample loss. ``ema`` (if given) is updated after every step."""
     model.train()
     total, seen = 0.0, 0
     for images, labels in tqdm(loader, desc="train", leave=False):
@@ -29,6 +32,8 @@ def train_one_epoch(model: nn.Module, loader: DataLoader, criterion: nn.Module,
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         scaler.step(optimizer)
         scaler.update()
+        if ema is not None:
+            ema.update(model)
 
         total += loss.item() * images.size(0)
         seen += images.size(0)

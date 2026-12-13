@@ -7,7 +7,8 @@ import torch
 
 
 def save_checkpoint(path: str, model, optimizer, scheduler, scaler, epoch: int, best_dice: float,
-                    config: Optional[Dict[str, Any]] = None) -> None:
+                    config: Optional[Dict[str, Any]] = None,
+                    extra: Optional[Dict[str, Any]] = None) -> None:
     """Write a checkpoint atomically (temp file + rename) so a crash never leaves a corrupt file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -20,6 +21,8 @@ def save_checkpoint(path: str, model, optimizer, scheduler, scaler, epoch: int, 
         "dice": best_dice,
         "config": config,
     }
+    if extra:
+        payload.update(extra)
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, tmp)
     os.replace(tmp, path)

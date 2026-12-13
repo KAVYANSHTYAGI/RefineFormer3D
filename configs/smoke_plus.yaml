@@ -1,0 +1,24 @@
+# Tiny CPU config exercising every optional refinement (used by the smoke test).
+model:
+  deep_supervision: true
+  full_res_path: true
+  antialias: true
+  attention: window_linear
+data:
+  batch_size: 2
+  val_batch_size: 1
+  num_workers: 0
+augment:
+  spatial_p: 1.0
+  elastic_alpha: 2
+  gamma_p: 1.0
+  intensity_p: 1.0
+loss:
+  region_dice_weight: 1.0
+optim:
+  warmup_epochs: 1
+train:
+  epochs: 3
+  ema_decay: 0.9
+  device: cpu
+  output_dir: runs/smoke_plus

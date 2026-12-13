@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 from ..config import ExperimentConfig, config_to_dict
 from .amp import build_grad_scaler
 from .checkpoint import load_checkpoint, save_checkpoint
+from .ema import ModelEMA
 from .optim import build_optimizer, build_scheduler
 from .train_epoch import train_one_epoch
 from .validate import validate
@@ -31,6 +32,7 @@ class Trainer:
         self.optimizer = build_optimizer(self.model, cfg.optim)
         self.scheduler = build_scheduler(self.optimizer, cfg.optim, cfg.train.epochs)
         self.scaler = build_grad_scaler(cfg.train.amp, device)
+        self.ema = ModelEMA(self.model, cfg.train.ema_decay) if cfg.train.ema_decay > 0 else None
         self.out_dir = Path(cfg.train.output_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.start_epoch, self.best_dice = 1, 0.0
@@ -40,13 +42,21 @@ class Trainer:
         if self.cfg.train.resume and last.is_file():
             payload = load_checkpoint(str(last), self.model, self.optimizer, self.scheduler, self.scaler,
                                       map_location=self.device)
+            if self.ema is not None and "ema_state" in payload:
+                self.ema.load_state_dict(payload)
             self.start_epoch = payload["epoch"] + 1
             self.best_dice = payload.get("dice", 0.0)
             self.log.info(f"Resumed from {last} at epoch {payload['epoch']} (best mean Dice {self.best_dice:.4f})")
 
     def _save(self, name: str, epoch: int) -> None:
+        """``last.pt`` keeps the raw weights (plus EMA state) for resuming; ``best.pt`` stores the evaluated weights."""
+        if name == "best.pt" and self.ema is not None:
+            save_checkpoint(str(self.out_dir / name), self.ema.module, self.optimizer, self.scheduler, self.scaler,
+                            epoch, self.best_dice, config_to_dict(self.cfg))
+            return
+        extra = self.ema.state_dict() if self.ema is not None else None
         save_checkpoint(str(self.out_dir / name), self.model, self.optimizer, self.scheduler, self.scaler,
-                        epoch, self.best_dice, config_to_dict(self.cfg))
+                        epoch, self.best_dice, config_to_dict(self.cfg), extra=extra)
 
     def fit(self) -> float:
         """Run training; returns the best mean Dice reached."""
@@ -58,8 +68,9 @@ class Trainer:
             lr = self.optimizer.param_groups[0]["lr"]
             train_loss = train_one_epoch(self.model, self.train_loader, self.criterion, self.optimizer,
                                          self.scaler, self.device, cfg.train.amp, cfg.train.grad_clip,
-                                         getattr(cfg.model, "deep_supervision", False))
-            metrics = validate(self.model, self.val_loader, self.criterion, self.device)
+                                         getattr(cfg.model, "deep_supervision", False), self.ema)
+            eval_model = self.ema.module if self.ema is not None else self.model
+            metrics = validate(eval_model, self.val_loader, self.criterion, self.device)
             if self.scheduler is not None:
                 self.scheduler.step()
 

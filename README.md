@@ -26,7 +26,7 @@ No data and no trained weights are included.
 ## Contents
 
 [Architecture](#architecture) · [Results](#results) · [Installation](#installation) · [Data](#data-preparation) ·
-[Training](#training) · [Evaluation](#evaluation) · [Python API](#python-api) · [Configuration](#configuration) ·
+[Training](#training) · [Improved recipe](#improved-recipe-optional) · [Evaluation](#evaluation) · [Python API](#python-api) · [Configuration](#configuration) ·
 [Implementation notes](#implementation-notes) · [Layout](#repository-layout) · [Tests](#tests) · [Citation](#citation)
 
 ## Architecture
@@ -54,7 +54,7 @@ No data and no trained weights are included.
 | Component | What it does |
 |---|---|
 | `PatchEmbed3D` | stride-2 (Ghost)conv, depth-wise positional conv, LayerNorm |
-| `TransformerBlock3D` | pre-norm shifted-window self-attention with 3D relative position bias, followed by `MixFFN3D` |
+| `TransformerBlock3D` | pre-norm attention followed by `MixFFN3D`; the attention is shifted-window softmax with 3D relative position bias, or optionally global linear attention (`window` / `linear` / `window_linear`) |
 | `MixFFN3D` | low-rank token MLP, mixed spatially by a 3×3×3 depth-wise conv |
 | `HierarchicalEncoder3D` | four stages at 1/2, 1/4, 1/8 and 1/16 resolution; gradient-checkpointed during training |
 | `RefinedDecoderHead3D` | three skip-fusion stages (`CrossFuse` + refinement conv), a final ×2 stage, main and two auxiliary heads |
@@ -142,6 +142,60 @@ Outputs go to `train.output_dir` (default `runs/refineformer3d_brats/`):
 frequency). **Augmentation:** random flip, 90° rotation, Gaussian noise. Add `model.deep_supervision=true` to also
 supervise the two auxiliary decoder heads (`loss.aux_weight`, default 0.4).
 
+## Improved recipe (optional)
+
+`configs/brats_plus.yaml` switches on every optional refinement below. Nothing changes unless you ask for it: the
+default config and the default model are exactly the paper model (verified against the original code).
+
+```bash
+rf3d-train --config configs/brats_plus.yaml
+```
+
+**Why a stride-2 stem needs help.** The network sees the input through a stride-2 convolution, so a one-voxel shift of
+the input can change which voxels the first features see, and thin structures such as the enhancing rim are only
+represented at half resolution. The refinements below address this directly.
+
+| Switch | What it does | Cost |
+|---|---|---|
+| `model.full_res_path` | adds a full-resolution detail branch (one stride-1 conv on the raw input) and fuses it into the final stage, so the prediction is made from voxel-accurate features instead of up-sampled half-resolution ones | +11.5k parameters (2.940M → 2.952M) |
+| `model.attention` | token mixer, swappable per run and per stage: `window` (paper), `linear` (global linear attention), `window_linear` (both, see below) | `window_linear`: +4 parameters |
+| `model.antialias` | fixed low-pass filter before down-sampling (the strided patch embeddings of stages 2–4), so features change little under a one-voxel shift | no parameters |
+| `augment.spatial_p` (+ `scale_range`, `rotate_deg`, `translate_vox`, `elastic_alpha`) | random scale, small rotation, translation (including odd-voxel shifts) and mild elastic deformation | data-loader time |
+| `augment.gamma_p`, `augment.intensity_p` | per-modality gamma and contrast / brightness changes; the zero background is left untouched | data-loader time |
+| `loss.region_dice_weight` | soft Dice directly on WT / TC / ET, the quantities the metric scores | none |
+| `train.ema_decay` | exponential moving average of the weights; the EMA weights are validated and stored in `best.pt` | one extra model copy |
+| `optim.warmup_epochs` | linear learning-rate warm-up before the cosine | none |
+| `model.deep_supervision` | also supervises the two auxiliary decoder heads (`loss.aux_weight`) | none at inference |
+
+**Swappable attention.** The token mixer of each encoder stage is a config switch (`model.attention`, applied to the stages
+in `model.linear_stages`, default all four; the others keep window attention):
+
+| `model.attention` | Mixer | Notes |
+|---|---|---|
+| `window` (default) | shifted-window softmax attention with relative position bias | the paper model |
+| `linear` | global linear attention, `phi(Q)(phi(K)^T V)` with `phi = elu + 1` | every voxel sees the whole volume at cost linear in the voxel count; no relative bias |
+| `window_linear` | window attention plus a global linear-attention branch added through a gate that starts at 0 | initially identical to `window`; the branch reuses the window attention's projections (`model.linear_share_projections=true`), or gets its own with `false` (about +0.37M parameters) |
+
+```bash
+rf3d-train --config configs/brats.yaml --set model.attention=linear                          # global linear attention
+rf3d-train --config configs/brats.yaml --set model.attention=window_linear model.linear_stages=[2,3]   # only the deep stages
+```
+
+Post-processing at evaluation time (off by default):
+
+```bash
+rf3d-evaluate --checkpoint runs/<run>/best.pt --data-root data/BRATS_SPLIT/val_npy --tta \
+    --post-island-min 100 --post-et-min 50
+```
+
+`--post-island-min N` removes tumour fragments smaller than `N` voxels. `--post-et-min N` relabels the enhancing tumour of
+a case as non-enhancing when it has fewer than `N` ET voxels, which avoids a Dice of about 0 on cases with no true ET.
+Both numbers are dataset-dependent: choose them on cases that are not used for the final report. When either flag is set
+the output lists the results with and without post-processing.
+
+> **Status.** These settings are standard, well-motivated choices, but they have **not** been tuned or benchmarked on
+> real BraTS data in this repository. Run `brats.yaml` and `brats_plus.yaml` on the same split and report both.
+
 ## Evaluation
 
 ```bash
@@ -176,6 +230,12 @@ with torch.no_grad():
 | `optim` | `lr` / `weight_decay` / `min_lr` | `2e-4` / `1e-5` / `1e-9` | |
 | | `t_max` | `null` | cosine length in epochs (`null` = `train.epochs`) |
 | `train` | `epochs` / `amp` / `grad_clip` | `300` / `fp16` / `0` | |
+| | `ema_decay` | `0` | weight EMA (0 = off) |
+| `model` (optional) | `attention` / `linear_stages` / `linear_share_projections` | `window` / `[0,1,2,3]` / `true` | window, linear or both; see [Improved recipe](#improved-recipe-optional) |
+| `model` (optional) | `full_res_path` / `full_res_channels` / `antialias` | `false` / `16` / `false` | see [Improved recipe](#improved-recipe-optional) |
+| `augment` (optional) | `spatial_p` / `gamma_p` / `intensity_p` | `0` / `0` / `0` | extra augmentation, off by default |
+| `loss` (optional) | `region_dice_weight` | `0` | soft Dice on WT / TC / ET |
+| `optim` (optional) | `warmup_epochs` | `0` | linear warm-up |
 
 ## Implementation notes
 
@@ -184,10 +244,14 @@ repository follows the code:
 
 - **Decoder fusion.** `CrossFuse` is `concat → 1×1×1 GhostConv → GroupNorm → SiLU → squeeze-excite`; the paper
   describes this stage as windowed cross-attention fusion.
+- **Attention.** The paper model uses window attention only. `linear` and `window_linear` are optional additions of this
+  repository (off by default).
 - **Encoder depth.** One transformer block per stage by default, so the shifted-window path is idle unless you set
   `model.depths=[2,2,2,2]` (numerically identical to the original implementation).
 - **"Boundary" loss.** The regulariser is a total-variation smoothness term on the softmax output.
 - **Deep supervision** is off by default; the original runs supervised the main head only.
+- **Added on top of the paper model.** `full_res_path`, `antialias` and the other options in the
+  [improved recipe](#improved-recipe-optional) are additions of this repository, off by default.
 - **Schedule.** The original scripts ran many more epochs with `T_max=100`; this repository defaults to 300 epochs
   with a single cosine decay.
 
@@ -195,24 +259,27 @@ repository follows the code:
 
 ```
 refineformer3d/
-├── configs/                   brats.yaml · brats_conv.yaml · smoke.yaml
+├── configs/                   brats.yaml · brats_conv.yaml · brats_plus.yaml · smoke.yaml · smoke_plus.yaml
 ├── src/refineformer3d/
 │   ├── models/
 │   │   ├── blocks/            drop_path · ghost_conv3d · low_rank_linear · mix_ffn3d
-│   │   │                      patch_embed3d · transformer_block3d · window_attention3d
+│   │   │                      patch_embed3d · transformer_block3d · window_attention3d · linear_attention3d
+│   │   │                      blur_pool3d · max_blur_pool3d · full_resolution_stem
 │   │   ├── encoder/           hierarchical_encoder3d
 │   │   ├── decoder/           cross_fuse · decoder_block3d · refined_decoder_head3d
 │   │   ├── functional/        window_partition · window_reverse · attention_mask · padding · …
 │   │   ├── refineformer3d.py  factory.py
 │   ├── data/
 │   │   ├── preprocessing/     nifti_io · intensity · cropping · labels · case_preprocessor · pipeline · splits
-│   │   ├── transforms/        random_flip3d · random_rotation3d · random_noise3d · compose3d · build
+│   │   ├── transforms/        random_flip3d · random_rotation3d · random_noise3d · random_spatial3d
+│   │   │                      random_gamma3d · random_intensity3d · compose3d · build
 │   │   ├── splits/            brats2017_train.csv · brats2017_val.csv
 │   │   └── brats_dataset.py   loaders.py · constants.py
-│   ├── losses/                dice · focal_tversky · weighted_cross_entropy · smoothness · refineformer_loss
+│   ├── losses/                dice · focal_tversky · weighted_cross_entropy · smoothness · region_dice · refineformer_loss
 │   ├── metrics/               dice_score · iou_score · hd95 · brats_regions · evaluate_case
-│   ├── engine/                trainer · train_epoch · validate · predict · tta · checkpoint · amp · optim
+│   ├── engine/                trainer · train_epoch · validate · predict · tta · checkpoint · amp · optim · ema
 │   ├── config/                typed dataclass configs + YAML loader with CLI overrides
+│   ├── postprocess/           suppress_small_enhancing · remove_small_islands · postprocess_prediction
 │   ├── utils/                 seed · device · logger · params
 │   └── cli/                   preprocess · train · evaluate
 ├── tests/
@@ -230,7 +297,8 @@ pytest
 
 The suite covers parameter counts (2.94 M / 4.88 M), forward and backward passes, arbitrary input sizes, every loss
 and metric, the augmentations, the complete preprocessing pipeline on synthetic NIfTI volumes, and an end-to-end CPU
-run of preprocess → train → resume → evaluate. No patient data is needed.
+run of preprocess → train → resume → evaluate, also with the full improved recipe (EMA, warm-up, extra augmentation,
+full-resolution path, post-processing). No patient data is needed.
 
 ## Citation
 
