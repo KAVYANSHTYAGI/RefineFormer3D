@@ -81,8 +81,8 @@ suite does verify is that the architecture reproduces the original implementatio
 ## Installation
 
 ```bash
-git clone https://github.com/<your-username>/refineformer3d.git
-cd refineformer3d
+git clone https://github.com/KAVYANSHTYAGI/RefineFormer3D.git
+cd RefineFormer3D
 python -m venv .venv && source .venv/bin/activate     # or use conda
 pip install -e ".[dev]"                                # install the PyTorch build for your CUDA first
 ```
